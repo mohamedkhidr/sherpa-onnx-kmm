@@ -19,12 +19,15 @@ import com.khidrew.transcription.platform.createPlatformDownloader
 import com.khidrew.transcription.platform.createPlatformModelStorage
 import com.khidrew.transcription.platform.createPlatformSpeakerProfileStore
 import com.khidrew.transcription.platform.downloadAndProvisionModelFlow
+import com.khidrew.transcription.ui.ThemeMode
 import transcription.RealtimeDictationSession
 import transcription.UnifiedTranscriber
 import transcription.audio.AudioResampler
 import transcription.audio.RealtimeAudioRecorder
 import transcription.benchmark.BenchmarkRunner
 import transcription.benchmark.BenchmarkScenario
+import transcription.engine.AsrEngine
+import transcription.engine.HardwareVerificationReport
 import transcription.engine.LazyPlatformAsrEngine
 import transcription.engine.PlatformEngineFactory
 import transcription.engine.PlatformHardware
@@ -63,10 +66,13 @@ enum class SampleTab(val label: String) {
 
 data class SampleUiState(
     val activeTab: SampleTab = SampleTab.MEDIA_FILE,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val hardwareCaps: PlatformHardwareCapabilities = PlatformHardware.detectCapabilities(),
     val selectedAccelerator: HardwareAccelerator = HardwareAccelerator.AUTO,
     val numThreads: Int = 2.coerceAtMost(PlatformHardware.detectCapabilities().cpuCores),
     val activeHardwareInfo: HardwareExecutionInfo = PlatformHardware.resolveExecutionInfo(HardwareAccelerator.AUTO, 2),
+    val hardwareVerificationReport: HardwareVerificationReport? = null,
+    val isVerifyingHardware: Boolean = false,
     val isInferenceRunning: Boolean = false,
     val activeTaskLabel: String = "Idle",
 
@@ -143,13 +149,30 @@ data class SampleUiState(
         DefaultModelsCatalog.WHISPER_TINY.id,
         DefaultModelsCatalog.SENSE_VOICE_CANTONESE.id
     ),
-    val benchmarkAccelerators: Set<HardwareAccelerator> = setOf(HardwareAccelerator.CPU),
-    val benchmarkCompareVad: Boolean = true,
+    val benchmarkAccelerators: Set<HardwareAccelerator> = defaultBenchmarkAccelerators(),
+    val benchmarkCompareVad: Boolean = false,
     val benchmarkCompareEnhancement: Boolean = false,
     val benchmarkProgressText: String = "",
     val benchmarkRunning: Boolean = false,
     val benchmarkResults: List<BenchmarkRunResult> = emptyList(),
     val benchmarkExportMessage: String = ""
+)
+
+private fun defaultBenchmarkAccelerators(): Set<HardwareAccelerator> = buildSet {
+    add(HardwareAccelerator.CPU)
+    val caps = PlatformHardware.detectCapabilities()
+    if (caps.gpuAvailable) add(HardwareAccelerator.GPU)
+    if (caps.npuAvailable) add(HardwareAccelerator.NPU)
+    if (size == 1) add(HardwareAccelerator.GPU)
+}
+
+private data class PreparedAsrEngines(
+    val parakeetEn: LazyPlatformAsrEngine,
+    val parakeetEuro: LazyPlatformAsrEngine?,
+    val whisper: LazyPlatformAsrEngine,
+    val specific: LazyPlatformAsrEngine,
+    val languageSpecificResolver: (String) -> AsrEngine?,
+    val releaseAll: suspend () -> Unit
 )
 
 class SherpaSampleController(
@@ -186,6 +209,40 @@ class SherpaSampleController(
 
     fun selectTab(tab: SampleTab) {
         _state.update { it.copy(activeTab = tab) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        _state.update { it.copy(themeMode = mode) }
+    }
+
+    fun cycleThemeMode() {
+        _state.update {
+            val entries = ThemeMode.entries
+            val next = entries[(entries.indexOf(it.themeMode) + 1) % entries.size]
+            it.copy(themeMode = next)
+        }
+    }
+
+    fun verifyHardwareAcceleration() {
+        val s = _state.value
+        if (s.isVerifyingHardware) return
+        scope.launch {
+            _state.update { it.copy(isVerifyingHardware = true) }
+            try {
+                val downloadedAsr = modelManager.getAvailableModels().firstOrNull {
+                    (it.engineType == ModelEngineType.PARAKEET ||
+                        it.engineType == ModelEngineType.WHISPER ||
+                        it.engineType == ModelEngineType.SENSE_VOICE) &&
+                        modelManager.isModelPresent(it)
+                }
+                val report = withContext(Dispatchers.Default) {
+                    PlatformHardware.verifyHardwareAcceleration(downloadedAsr, storageProvider)
+                }
+                _state.update { it.copy(hardwareVerificationReport = report) }
+            } finally {
+                _state.update { it.copy(isVerifyingHardware = false) }
+            }
+        }
     }
 
     fun setAccelerator(acc: HardwareAccelerator) {
@@ -227,7 +284,110 @@ class SherpaSampleController(
             }
             m.id to status
         }
-        _state.update { it.copy(modelStatuses = statuses) }
+        val downloadedAsrIds = modelManager.getAvailableModels()
+            .filter {
+                (it.engineType == ModelEngineType.PARAKEET ||
+                    it.engineType == ModelEngineType.WHISPER ||
+                    it.engineType == ModelEngineType.SENSE_VOICE) &&
+                    statuses[it.id] is ModelDownloadStatus.Downloaded
+            }
+            .map { it.id }
+            .toSet()
+        _state.update { s ->
+            val currentHasDownloaded = s.benchmarkSelectedModelIds.any { it in downloadedAsrIds }
+            s.copy(
+                modelStatuses = statuses,
+                benchmarkSelectedModelIds = if (!currentHasDownloaded && downloadedAsrIds.isNotEmpty()) {
+                    downloadedAsrIds
+                } else {
+                    s.benchmarkSelectedModelIds
+                }
+            )
+        }
+    }
+
+    fun resolveAutoBestFitPreview(language: String = _state.value.selectedLanguage): AsrModelInfo? {
+        if (language == "auto") return null
+        val s = _state.value
+        return modelManager.resolveBestFitModel(
+            language = language,
+            preferredParakeetId = s.selectedParakeetId,
+            preferredWhisperId = s.selectedWhisperId,
+            preferredSpecificId = s.selectedSpecificId
+        )
+    }
+
+    private fun prepareAsrEngines(s: SampleUiState): PreparedAsrEngines {
+        val isAuto = s.engineMode == TranscriptionEngineType.AUTO_ROUTER
+        val parakeetModel = if (isAuto) {
+            val selected = modelManager.getModelById(s.selectedParakeetId)
+            if (selected != null && modelManager.isModelPresent(selected) && selected.supportsLanguage("en")) {
+                selected
+            } else {
+                modelManager.resolveBestFitModel("en", s.selectedParakeetId, s.selectedWhisperId, s.selectedSpecificId)
+                    .takeIf { it.engineType == ModelEngineType.PARAKEET }
+                    ?: selected
+                    ?: DefaultModelsCatalog.PARAKEET_TDT_110M
+            }
+        } else {
+            modelManager.getModelById(s.selectedParakeetId) ?: DefaultModelsCatalog.PARAKEET_TDT_110M
+        }
+
+        val euroModel = DefaultModelsCatalog.PARAKEET_TDT_0_6B_V3_EURO
+        val parakeetEuroEngine = if (modelManager.isModelPresent(euroModel) && euroModel.id != parakeetModel.id) {
+            LazyPlatformAsrEngine(euroModel, storageProvider, s.selectedAccelerator, s.numThreads)
+        } else null
+
+        val whisperModel = if (isAuto) {
+            val selected = modelManager.getModelById(s.selectedWhisperId)
+            if (selected != null && modelManager.isModelPresent(selected)) {
+                selected
+            } else {
+                modelManager.resolveBestFitModel("ar", s.selectedParakeetId, s.selectedWhisperId, s.selectedSpecificId)
+                    .takeIf { it.engineType == ModelEngineType.WHISPER }
+                    ?: selected
+                    ?: DefaultModelsCatalog.WHISPER_TINY
+            }
+        } else {
+            modelManager.getModelById(s.selectedWhisperId) ?: DefaultModelsCatalog.WHISPER_TINY
+        }
+
+        val specificModel = modelManager.getModelById(s.selectedSpecificId) ?: DefaultModelsCatalog.SENSE_VOICE_CANTONESE
+
+        val parakeetEngine = LazyPlatformAsrEngine(parakeetModel, storageProvider, s.selectedAccelerator, s.numThreads)
+        val whisperEngine = LazyPlatformAsrEngine(whisperModel, storageProvider, s.selectedAccelerator, s.numThreads)
+        val specificEngine = LazyPlatformAsrEngine(specificModel, storageProvider, s.selectedAccelerator, s.numThreads)
+
+        val dynamicSpecificEngines = mutableMapOf<String, LazyPlatformAsrEngine>()
+        val specificResolver: (String) -> AsrEngine? = { normalizedLang ->
+            val match = modelManager.findLanguageSpecificModel(
+                language = normalizedLang,
+                preferredSpecificId = s.selectedSpecificId,
+                requireDownloaded = true
+            )
+            when {
+                match == null -> null
+                match.id == specificModel.id -> specificEngine
+                else -> dynamicSpecificEngines.getOrPut(match.id) {
+                    LazyPlatformAsrEngine(match, storageProvider, s.selectedAccelerator, s.numThreads)
+                }
+            }
+        }
+
+        return PreparedAsrEngines(
+            parakeetEn = parakeetEngine,
+            parakeetEuro = parakeetEuroEngine,
+            whisper = whisperEngine,
+            specific = specificEngine,
+            languageSpecificResolver = specificResolver,
+            releaseAll = {
+                parakeetEngine.release()
+                parakeetEuroEngine?.release()
+                whisperEngine.release()
+                specificEngine.release()
+                dynamicSpecificEngines.values.forEach { it.release() }
+            }
+        )
     }
 
     fun downloadModel(model: AsrModelInfo) {
@@ -342,14 +502,12 @@ class SherpaSampleController(
             }
 
             val resourcesToRelease = mutableListOf<() -> Unit>()
+            var engines: PreparedAsrEngines? = null
             try {
-                val parakeetModel = modelManager.getModelById(s.selectedParakeetId) ?: DefaultModelsCatalog.PARAKEET_TDT_110M
-                val whisperModel = modelManager.getModelById(s.selectedWhisperId) ?: DefaultModelsCatalog.WHISPER_TINY
-                val specificModel = modelManager.getModelById(s.selectedSpecificId) ?: DefaultModelsCatalog.SENSE_VOICE_CANTONESE
-
-                val parakeetEngine = LazyPlatformAsrEngine(parakeetModel, storageProvider, s.selectedAccelerator, s.numThreads)
-                val whisperEngine = LazyPlatformAsrEngine(whisperModel, storageProvider, s.selectedAccelerator, s.numThreads)
-                val senseVoiceEngine = LazyPlatformAsrEngine(specificModel, storageProvider, s.selectedAccelerator, s.numThreads)
+                engines = prepareAsrEngines(s)
+                val parakeetEngine = engines.parakeetEn
+                val whisperEngine = engines.whisper
+                val senseVoiceEngine = engines.specific
 
                 val vad = if (s.enableVad && modelManager.isModelDownloaded(DefaultModelsCatalog.SILERO_VAD)) {
                     PlatformEngineFactory.createVad(
@@ -418,7 +576,9 @@ class SherpaSampleController(
                     speechEnhancer = enhancer,
                     speakerDiarizer = diarizer,
                     speakerIdentifier = getOrCreateSpeakerIdentifier(),
-                    modelManager = modelManager
+                    modelManager = modelManager,
+                    parakeetEuroEngine = engines.parakeetEuro,
+                    languageSpecificResolver = engines.languageSpecificResolver
                 )
 
                 val fileName = filePath.substringAfterLast('/').substringAfterLast('\\')
@@ -496,6 +656,7 @@ class SherpaSampleController(
             } catch (e: Exception) {
                 _state.update { it.copy(fileStatusText = "Failed: ${e.message}") }
             } finally {
+                runCatching { engines?.releaseAll?.invoke() }
                 resourcesToRelease.forEach { runCatching { it() } }
                 _state.update { it.copy(isInferenceRunning = false, activeTaskLabel = "Idle") }
             }
@@ -630,13 +791,10 @@ class SherpaSampleController(
             }
 
             try {
-                val parakeetModel = modelManager.getModelById(s.selectedParakeetId) ?: DefaultModelsCatalog.PARAKEET_TDT_110M
-                val whisperModel = modelManager.getModelById(s.selectedWhisperId) ?: DefaultModelsCatalog.WHISPER_TINY
-                val specificModel = modelManager.getModelById(s.selectedSpecificId) ?: DefaultModelsCatalog.SENSE_VOICE_CANTONESE
-
-                val parakeetEngine = LazyPlatformAsrEngine(parakeetModel, storageProvider, s.selectedAccelerator, s.numThreads)
-                val whisperEngine = LazyPlatformAsrEngine(whisperModel, storageProvider, s.selectedAccelerator, s.numThreads)
-                val senseVoiceEngine = LazyPlatformAsrEngine(specificModel, storageProvider, s.selectedAccelerator, s.numThreads)
+                val engines = prepareAsrEngines(s)
+                val parakeetEngine = engines.parakeetEn
+                val whisperEngine = engines.whisper
+                val senseVoiceEngine = engines.specific
 
                 val streamingEngine = if (
                     s.realtimeStrategy == RealtimeStrategyType.NATIVE_STREAMING &&
@@ -697,7 +855,9 @@ class SherpaSampleController(
                     streamingEngine = streamingEngine,
                     languageIdentifier = slid,
                     vad = vad,
-                    speechEnhancer = enhancer
+                    speechEnhancer = enhancer,
+                    parakeetEuroEngine = engines.parakeetEuro,
+                    languageSpecificResolver = engines.languageSpecificResolver
                 )
 
                 val session = transcriber.createDictationSession(s.realtimeStrategy)
@@ -864,6 +1024,12 @@ class SherpaSampleController(
                         val preferred = when (s.engineMode) {
                             TranscriptionEngineType.WHISPER_ONNX -> modelManager.getModelById(s.selectedWhisperId)
                             TranscriptionEngineType.SENSE_VOICE_ONNX -> modelManager.getModelById(s.selectedSpecificId)
+                            TranscriptionEngineType.AUTO_ROUTER -> modelManager.resolveBestFitModel(
+                                language = s.selectedLanguage.takeIf { it != "auto" } ?: "en",
+                                preferredParakeetId = s.selectedParakeetId,
+                                preferredWhisperId = s.selectedWhisperId,
+                                preferredSpecificId = s.selectedSpecificId
+                            )
                             else -> modelManager.getModelById(s.selectedParakeetId)
                         } ?: DefaultModelsCatalog.PARAKEET_TDT_110M
                         if (modelManager.isModelDownloaded(preferred)) {
@@ -1142,6 +1308,25 @@ class SherpaSampleController(
             val next = if (acc in it.benchmarkAccelerators) it.benchmarkAccelerators - acc else it.benchmarkAccelerators + acc
             it.copy(benchmarkAccelerators = next.ifEmpty { setOf(HardwareAccelerator.CPU) })
         }
+    }
+
+    fun selectDownloadedBenchmarkModels() {
+        val downloaded = modelManager.getAvailableModels()
+            .filter {
+                (it.engineType == ModelEngineType.PARAKEET ||
+                    it.engineType == ModelEngineType.WHISPER ||
+                    it.engineType == ModelEngineType.SENSE_VOICE) &&
+                    modelManager.isModelPresent(it)
+            }
+            .map { it.id }
+            .toSet()
+        if (downloaded.isNotEmpty()) {
+            _state.update { it.copy(benchmarkSelectedModelIds = downloaded) }
+        }
+    }
+
+    fun selectBenchmarkAcceleratorsPreset(accs: Set<HardwareAccelerator>) {
+        _state.update { it.copy(benchmarkAccelerators = accs.ifEmpty { setOf(HardwareAccelerator.CPU) }) }
     }
 
     fun setBenchmarkCompareVad(v: Boolean) = _state.update { it.copy(benchmarkCompareVad = v) }

@@ -415,6 +415,21 @@ fun EngineAndLanguageConfigCard(
                 }
             }
 
+            if (state.engineMode == TranscriptionEngineType.AUTO_ROUTER) {
+                val resolvedModel = controller.resolveAutoBestFitPreview(state.selectedLanguage)
+                val autoSummary = if (resolvedModel != null) {
+                    "Auto Best-Fit (${state.selectedLanguage}) → ${resolvedModel.name}"
+                } else {
+                    "Auto Best-Fit (SLID): Language-Specific (e.g. Cantonese) → Parakeet (EN / 25 Euro) → Whisper (Other)"
+                }
+                Text(
+                    text = autoSummary,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
             Text("Parakeet Model (EN / Euro):", style = MaterialTheme.typography.labelSmall)
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

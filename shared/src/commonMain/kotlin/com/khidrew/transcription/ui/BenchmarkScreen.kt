@@ -22,7 +22,9 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,6 +35,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.khidrew.transcription.platform.ModelDownloadStatus
 import com.khidrew.transcription.platform.rememberMediaFilePicker
 import com.khidrew.transcription.platform.saveReportFile
 import com.khidrew.transcription.state.SampleTab
@@ -104,6 +107,48 @@ fun BenchmarkScreen(
                         valueRange = 1f..state.hardwareCaps.cpuCores.toFloat().coerceAtLeast(1f),
                         steps = (state.hardwareCaps.cpuCores - 2).coerceAtLeast(0)
                     )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { controller.verifyHardwareAcceleration() },
+                            enabled = !state.isVerifyingHardware
+                        ) {
+                            Text(if (state.isVerifyingHardware) "Verifying Hardware..." else "Verify Hardware / QNN")
+                        }
+                    }
+
+                    state.hardwareVerificationReport?.let { report ->
+                        Surface(
+                            color = if (report.probeSucceeded && !report.fallbackOccurred) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = report.summary,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Verified Provider: ${report.verifiedProvider.uppercase()} • QNN Device=${report.qnnSupportedOnDevice} • QNN Libs=${report.qnnBackendLibsPresent} • NNAPI=${report.nnapiAvailable}",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                report.checks.forEach { chk ->
+                                    Text("• $chk", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -142,18 +187,42 @@ fun BenchmarkScreen(
                         Text("Benchmark Audio: $activeFile", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     }
 
-                    Text("Select Models to Compare:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Text("Select Models to Compare:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        OutlinedButton(onClick = { controller.selectDownloadedBenchmarkModels() }) {
+                            Text("Select Downloaded", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         asrModels.forEach { m ->
+                            val isReady = state.modelStatuses[m.id] is ModelDownloadStatus.Downloaded
+                            val shortName = m.name.substringBefore(" (")
                             FilterChip(
                                 selected = m.id in state.benchmarkSelectedModelIds,
                                 onClick = { controller.toggleBenchmarkModel(m.id) },
-                                label = { Text(m.name.substringBefore(" (")) }
+                                label = { Text(if (isReady) "$shortName ✓" else "$shortName (Missing)") }
                             )
                         }
                     }
 
-                    Text("Select Hardware Targets:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Text("Select Hardware Targets:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        OutlinedButton(
+                            onClick = {
+                                controller.selectBenchmarkAcceleratorsPreset(
+                                    setOf(HardwareAccelerator.CPU, HardwareAccelerator.GPU, HardwareAccelerator.NPU)
+                                )
+                            }
+                        ) {
+                            Text("CPU + GPU + NPU", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(HardwareAccelerator.CPU, HardwareAccelerator.GPU, HardwareAccelerator.NPU).forEach { acc ->
                             FilterChip(
@@ -210,8 +279,9 @@ fun BenchmarkScreen(
                                         HardwareAccelerator.GPU -> Color(0xFF1565C0)
                                         else -> Color(0xFF00695C)
                                     }
+                                    val trackColor = MaterialTheme.colorScheme.surfaceVariant
                                     Canvas(modifier = Modifier.fillMaxWidth().height(12.dp)) {
-                                        drawRect(color = Color.LightGray.copy(alpha = 0.35f), size = size)
+                                        drawRect(color = trackColor, size = size)
                                         drawRect(color = barColor, topLeft = Offset.Zero, size = Size(size.width * fraction, size.height))
                                     }
                                 }
@@ -252,6 +322,30 @@ fun BenchmarkScreen(
                 }
             }
 
+            items(state.benchmarkResults.groupBy { it.modelName }.entries.toList()) { (modelName, runs) ->
+                if (runs.size > 1) {
+                    val cpuBaseline = runs.firstOrNull { it.hardwareRequested == HardwareAccelerator.CPU && it.error == null && it.processingTimeMs > 0 }
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Model Comparison: $modelName", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            runs.forEach { r ->
+                                val rtfStr = ((r.rtf * 1000f).roundToInt() / 1000f).toString()
+                                val vsCpu = if (cpuBaseline != null && r.error == null && r.processingTimeMs > 0) {
+                                    val ratio = ((cpuBaseline.processingTimeMs.toFloat() / r.processingTimeMs.toFloat()) * 100f).roundToInt() / 100f
+                                    " • ${ratio}x vs CPU"
+                                } else ""
+                                val fallbackTag = if (r.fallbackOccurred) " [Fallback->${r.providerUsed.uppercase()}]" else ""
+                                Text(
+                                    text = "${r.hardwareRequested.label} (${r.providerUsed.uppercase()}$fallbackTag): ${if (r.error != null) "ERR ${r.error}" else "${r.processingTimeMs}ms • RTF $rtfStr$vsCpu"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (r.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             items(state.benchmarkResults) { res ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -266,11 +360,15 @@ fun BenchmarkScreen(
                         } else {
                             val rtfStr = ((res.rtf * 1000f).roundToInt() / 1000f).toString()
                             val memStr = ((res.memoryDeltaMB * 10f).roundToInt() / 10f).toString()
+                            val fallbackTag = if (res.fallbackOccurred) " • FALLBACK" else ""
                             Text(
-                                "HW: ${res.hardwareActual.label} (${res.providerUsed}) • Init: ${res.initTimeMs}ms • Decode: ${res.processingTimeMs}ms • RTF: $rtfStr • Mem Δ: ${memStr}MB • Words: ${res.wordCount}",
+                                "Req: ${res.hardwareRequested.label} → Actual: ${res.hardwareActual.label} (${res.providerUsed}$fallbackTag) • Init: ${res.initTimeMs}ms • Decode: ${res.processingTimeMs}ms • RTF: $rtfStr • Mem Δ: ${memStr}MB • Words: ${res.wordCount}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
+                                color = if (res.fallbackOccurred) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                             )
+                            if (res.hardwareNotes.isNotBlank()) {
+                                Text(res.hardwareNotes, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                             if (res.transcriptPreview.isNotBlank()) {
                                 Text(res.transcriptPreview, style = MaterialTheme.typography.bodySmall)
                             }
