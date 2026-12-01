@@ -1,26 +1,23 @@
-# Sherpa-ONNX Kotlin Multiplatform Module & Sample App (Android & Windows)
+# Sherpa-ONNX Kotlin Multiplatform Module & Sample App (Android, iOS, Windows & macOS)
 
-This repository provides a reusable Kotlin Multiplatform `:sherpa-onnx` library module (adapted and extended from NotelyVoicePro's transcription module and `sherpa-onnx` Android/JVM bindings) along with a Compose Multiplatform sample application for **Android** (`:androidApp`) and **Windows** (`:desktopApp`).
+This repository provides a reusable Kotlin Multiplatform `:sherpa-onnx` library module along with a Compose Multiplatform sample application for **Android** (`:androidApp`), **iOS** (`iosApp`), and **Windows / macOS Desktop** (`:desktopApp`).
 
 ## Modules
 
-- [`:sherpa-onnx`](./sherpa-onnx) — Reusable KMP speech & audio AI module (`android` + `jvm`):
+- [`:sherpa-onnx`](./sherpa-onnx) — Reusable KMP speech & audio AI module (`android`, `jvm` [Windows + macOS], `iosArm64`, `iosSimulatorArm64`, `macosArm64`):
   - Pure inference, routing, VAD, diarization, speaker ID, and storage/profile contracts (`ModelStorageProvider`, `SpeakerProfileStore`) — checks model presence and resolves paths via contracts without owning model downloads, archive extraction, or media file decoding
-  - Real-time microphone capture (`AudioRecord` on Android, `javax.sound.sampled` on Windows)
-  - ASR Engines: NVIDIA Parakeet (English & 25 European languages), Whisper (99+ languages), SenseVoice (Cantonese `yue` / Mandarin / English / Japanese / Korean), and Online Streaming Zipformer
-  - Spoken Language Identification (Whisper SLID) & Smart Hybrid Routing
-  - Silero Neural VAD & GTCRN Speech Enhancement
-  - Offline Speaker Diarization (Pyannote Segmentation 3.0 + 3D-Speaker ERes2Net)
-  - Speaker Identification & Verification (enrollment + JSON codec)
-  - Hardware execution telemetry & selector (`CPU` / `GPU` / `NPU`)
-  - Comparative Benchmark Runner with Markdown / CSV / JSON report export
-- [`:shared`](./shared) — Shared Compose Multiplatform UI, state controller, and platform implementations (model storage & archive extraction, Ktor OkHttp/CIO model downloader, and Android `MediaExtractor`/`MediaCodec` + Windows WAV/`ffmpeg` pipe audio decoders) for the 6-tab sample studio (`Media File`, `Realtime`, `Diarize`, `Speaker ID`, `Bench & HW`, `Models`).
+  - Real-time microphone capture (`AudioRecord` on Android, `javax.sound.sampled` on Desktop, `AVAudioEngine` on iOS/macOS)
+  - Auto Best-Fit Smart Routing (`ModelManager.resolveBestFitModel` & `SmartHybridRouter`): dedicated language-specific model first (e.g. SenseVoice for Cantonese `yue`), NVIDIA Parakeet for English (`110M`/`v2`) and 24 European languages (`0.6B v3 Euro`), and Whisper for all other languages
+  - Hardware execution telemetry & verification (`CPU` / `GPU` / `NPU`: Android NNAPI + Qualcomm QNN HTP with `QnnConfig` & `prependAdspLibraryPath`, Apple CoreML, Desktop CUDA/OpenVINO/CoreML)
+  - Side-by-side multi-model & multi-hardware Benchmark Runner (`CPU` vs `GPU` vs `NPU`, RTF, speedup, fallback reporting, Markdown/CSV/JSON export)
+- [`:shared`](./shared) — Shared Compose Multiplatform UI (with Light / Dark / System Material 3 theme toggle), state controller, and platform delegates (storage & archive extraction, Ktor OkHttp/CIO/Darwin downloader, and MediaCodec/WAV+ffmpeg+afconvert/AVFoundation audio decoders).
 - [`:androidApp`](./androidApp) — Android sample host application.
-- [`:desktopApp`](./desktopApp) — Windows Desktop JVM sample host application.
+- [`:desktopApp`](./desktopApp) — Windows & macOS Desktop JVM sample host application.
+- [`iosApp`](./iosApp) — SwiftUI iOS host entrypoint wrapping `MainViewControllerKt.MainViewController()`.
 
 ## Build & Run
 
-- **Windows Desktop Sample**:
+- **Windows / macOS Desktop Sample**:
   ```powershell
   .\gradlew.bat :desktopApp:run
   ```
@@ -32,3 +29,5 @@ This repository provides a reusable Kotlin Multiplatform `:sherpa-onnx` library 
   ```powershell
   .\gradlew.bat :sherpa-onnx:jvmTest :shared:jvmTest
   ```
+- **iOS Build (requires macOS + Xcode + `SherpaOnnx.xcframework`)**:
+  Open `iosApp/` in Xcode, link `SherpaOnnx.xcframework` + `SherpaOnnx.swift` into `SherpaOnnxSwiftBridge.swift`, and run `linkDebugFrameworkIosSimulatorArm64` / Xcode build.

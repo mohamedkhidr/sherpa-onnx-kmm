@@ -9,6 +9,16 @@ plugins {
 
 kotlin {
     jvm()
+    listOf(
+        iosArm64(),
+        iosSimulatorArm64()
+    ).forEach { iosTarget ->
+        iosTarget.binaries.framework {
+            baseName = "Shared"
+            isStatic = true
+            export(project(":sherpa-onnx"))
+        }
+    }
     android {
        namespace = "com.khidrew.transcription.shared"
        compileSdk = libs.versions.android.compileSdk.get().toInt()
@@ -53,6 +63,9 @@ kotlin {
         jvmMain.dependencies {
             implementation(libs.ktor.client.cio)
             implementation(libs.commons.compress)
+        }
+        iosMain.dependencies {
+            implementation(libs.ktor.client.darwin)
         }
         jvmTest.dependencies {
             implementation(libs.kotlin.test)

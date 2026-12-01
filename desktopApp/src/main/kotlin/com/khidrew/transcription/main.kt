@@ -8,7 +8,7 @@ import androidx.compose.ui.window.rememberWindowState
 fun main() = application {
     Window(
         onCloseRequest = ::exitApplication,
-        title = "Sherpa-ONNX Studio — Android & Windows",
+        title = "Sherpa-ONNX Studio — Desktop (Windows & macOS)",
         state = rememberWindowState(width = 1240.dp, height = 840.dp)
     ) {
         App()
