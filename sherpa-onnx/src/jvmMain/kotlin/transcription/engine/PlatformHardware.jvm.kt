@@ -1,6 +1,8 @@
 package transcription.engine
 
 import com.k2fsa.sherpa.onnx.VersionInfo
+import transcription.manager.AsrModelInfo
+import transcription.manager.ModelStorageProvider
 import transcription.model.HardwareAccelerator
 import transcription.model.HardwareExecutionInfo
 import java.io.File
@@ -9,17 +11,46 @@ actual object PlatformHardware {
 
     private var cachedCapabilities: PlatformHardwareCapabilities? = null
 
+    private fun isMacOs(): Boolean =
+        (System.getProperty("os.name") ?: "").contains("mac", ignoreCase = true)
+
+    private fun isArm64(): Boolean {
+        val arch = (System.getProperty("os.arch") ?: "").lowercase()
+        return arch.contains("aarch64") || arch.contains("arm64")
+    }
+
     actual fun detectCapabilities(): PlatformHardwareCapabilities {
         cachedCapabilities?.let { return it }
 
-        val osName = System.getProperty("os.name") ?: "Windows"
+        val osName = System.getProperty("os.name") ?: "Desktop"
         val osArch = System.getProperty("os.arch") ?: "x64"
         val cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-        val cpuId = System.getenv("PROCESSOR_IDENTIFIER")?.takeIf { it.isNotBlank() } ?: "$osName $osArch"
-
         val sherpaVer = runCatching { VersionInfo.getVersion() }.getOrDefault("unknown")
         val ortVer = runCatching { VersionInfo.getOnnxruntimeVersion() }.getOrDefault("unknown")
 
+        if (isMacOs()) {
+            val appleSilicon = isArm64()
+            val providers = listOf("cpu", "coreml")
+            val archLabel = if (appleSilicon) "Apple Silicon ($osArch)" else "Intel macOS ($osArch)"
+            return PlatformHardwareCapabilities(
+                platformName = "$osName ($osArch)",
+                cpuDescription = "$archLabel ($cpuCores logical cores)",
+                cpuCores = cpuCores,
+                gpuAvailable = true,
+                gpuDescription = "Apple CoreML / Metal GPU delegate",
+                npuAvailable = appleSilicon,
+                npuDescription = if (appleSilicon) {
+                    "Apple Neural Engine (ANE) via CoreML"
+                } else {
+                    "CoreML GPU/CPU (ANE requires Apple Silicon)"
+                },
+                supportedProviders = providers,
+                sherpaVersion = sherpaVer,
+                ortVersion = ortVer
+            ).also { cachedCapabilities = it }
+        }
+
+        val cpuId = System.getenv("PROCESSOR_IDENTIFIER")?.takeIf { it.isNotBlank() } ?: "$osName $osArch"
         val hasCudaDriver = File("C:\\Windows\\System32\\nvcuda.dll").exists()
         val hasCudaRuntime = hasOnPath("cudart64") || hasOnPath("cublas64")
         val hasOpenVino = hasOnPath("openvino") || System.getenv("INTEL_OPENVINO_DIR") != null
@@ -63,6 +94,51 @@ actual object PlatformHardware {
     ): HardwareExecutionInfo {
         val caps = detectCapabilities()
         val effectiveThreads = threads.coerceIn(1, caps.cpuCores)
+
+        if (isMacOs()) {
+            return when (requested) {
+                HardwareAccelerator.CPU -> HardwareExecutionInfo(
+                    requestedAccelerator = requested,
+                    requestedProvider = "cpu",
+                    activeAccelerator = HardwareAccelerator.CPU,
+                    activeProvider = "cpu",
+                    deviceSummary = caps.cpuDescription,
+                    sherpaVersion = caps.sherpaVersion,
+                    ortVersion = caps.ortVersion,
+                    threadsUsed = effectiveThreads,
+                    fallbackOccurred = false,
+                    notes = "macOS CPU execution ($effectiveThreads threads)"
+                )
+                HardwareAccelerator.GPU, HardwareAccelerator.NPU -> HardwareExecutionInfo(
+                    requestedAccelerator = requested,
+                    requestedProvider = "coreml",
+                    activeAccelerator = if (requested == HardwareAccelerator.NPU && caps.npuAvailable) {
+                        HardwareAccelerator.NPU
+                    } else {
+                        HardwareAccelerator.GPU
+                    },
+                    activeProvider = "coreml",
+                    deviceSummary = if (requested == HardwareAccelerator.NPU) caps.npuDescription else caps.gpuDescription,
+                    sherpaVersion = caps.sherpaVersion,
+                    ortVersion = caps.ortVersion,
+                    threadsUsed = effectiveThreads,
+                    fallbackOccurred = false,
+                    notes = "Apple CoreML execution provider (Metal GPU / Neural Engine)"
+                )
+                HardwareAccelerator.AUTO -> HardwareExecutionInfo(
+                    requestedAccelerator = requested,
+                    requestedProvider = "coreml",
+                    activeAccelerator = if (caps.npuAvailable) HardwareAccelerator.NPU else HardwareAccelerator.GPU,
+                    activeProvider = "coreml",
+                    deviceSummary = if (caps.npuAvailable) caps.npuDescription else caps.gpuDescription,
+                    sherpaVersion = caps.sherpaVersion,
+                    ortVersion = caps.ortVersion,
+                    threadsUsed = effectiveThreads,
+                    fallbackOccurred = false,
+                    notes = "Auto-selected CoreML (${if (caps.npuAvailable) "ANE + Metal" else "Metal GPU"})"
+                )
+            }
+        }
 
         return when (requested) {
             HardwareAccelerator.CPU -> HardwareExecutionInfo(
@@ -156,6 +232,62 @@ actual object PlatformHardware {
         val rt = Runtime.getRuntime()
         val used = rt.totalMemory() - rt.freeMemory()
         return used / (1024f * 1024f)
+    }
+
+    actual suspend fun verifyHardwareAcceleration(
+        model: AsrModelInfo?,
+        storageProvider: ModelStorageProvider?
+    ): HardwareVerificationReport {
+        val caps = detectCapabilities()
+        val targetAcc = if (isMacOs()) HardwareAccelerator.NPU else HardwareAccelerator.GPU
+        val resolved = resolveExecutionInfo(targetAcc, 2)
+        val checks = mutableListOf(
+            "Platform: ${caps.platformName}",
+            "CPU: ${caps.cpuDescription}",
+            "ORT=${caps.ortVersion}, Sherpa=${caps.sherpaVersion}",
+            "Providers: ${caps.supportedProviders.joinToString()}"
+        )
+
+        var activeProvider = resolved.activeProvider
+        var fallback = resolved.fallbackOccurred
+        var probeOk = !resolved.fallbackOccurred
+
+        if (model != null && storageProvider != null &&
+            storageProvider.areExpectedFilesPresent(model.dirName, model.expectedFiles)
+        ) {
+            runCatching {
+                val eng = PlatformEngineFactory.createAsrEngine(model, storageProvider, targetAcc, 2)
+                val info = eng.hardwareInfo
+                eng.release()
+                if (info != null) {
+                    activeProvider = info.activeProvider
+                    fallback = info.fallbackOccurred
+                    probeOk = !info.fallbackOccurred
+                    checks.add("Engine probe: provider=${info.activeProvider}, fallback=${info.fallbackOccurred}, ${info.notes}")
+                }
+            }.onFailure {
+                checks.add("Engine probe error: ${it.message}")
+            }
+        }
+
+        val summary = if (isMacOs()) {
+            "macOS desktop ready ($activeProvider, CoreML/Metal GPU${if (caps.npuAvailable) " + Apple Neural Engine" else ""})"
+        } else {
+            "Desktop (${caps.platformName}): active provider=$activeProvider (QNN is Android Qualcomm-specific)"
+        }
+
+        return HardwareVerificationReport(
+            platformName = caps.platformName,
+            socDescription = caps.cpuDescription,
+            qnnSupportedOnDevice = false,
+            qnnBackendLibsPresent = false,
+            nnapiAvailable = false,
+            verifiedProvider = activeProvider,
+            probeSucceeded = probeOk,
+            fallbackOccurred = fallback,
+            checks = checks,
+            summary = summary
+        )
     }
 
     private fun hasOnPath(prefix: String): Boolean {

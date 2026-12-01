@@ -204,6 +204,8 @@ data class BenchmarkRunResult(
     val detectedLanguage: String?,
     val wordCount: Int,
     val transcriptPreview: String,
+    val fallbackOccurred: Boolean = false,
+    val hardwareNotes: String = "",
     val error: String? = null
 )
 
