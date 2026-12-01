@@ -80,18 +80,59 @@ class SherpaModuleCommonTest {
 
     @Test
     fun testSmartHybridRouterRoutesEnglishCantoneseAndNonEuroLanguages() = runTest {
-        val parakeet = FakeEngine("Parakeet", isMonotonic = true, output = "english or euro")
+        val parakeetEn = FakeEngine("Parakeet-EN", isMonotonic = true, output = "english")
+        val parakeetEuro = FakeEngine("Parakeet-Euro", isMonotonic = true, output = "euro")
         val whisper = FakeEngine("Whisper", isMonotonic = false, output = "multilingual")
         val senseVoice = FakeEngine("SenseVoice", isMonotonic = true, output = "cantonese")
 
         val cfg = TranscriptionConfig(engineType = TranscriptionEngineType.AUTO_ROUTER, autoDetectLanguage = true)
 
-        val euroRouter = SmartHybridRouter(cfg, parakeet, whisper, senseVoice, languageIdentifier = FakeSlid("fr"))
-        assertEquals(parakeet, euroRouter.resolveEngineForLanguage("fr"))
-        assertEquals(parakeet, euroRouter.resolveEngineForLanguage("en"))
+        val euroRouter = SmartHybridRouter(
+            config = cfg,
+            parakeetEngine = parakeetEn,
+            whisperEngine = whisper,
+            senseVoiceEngine = senseVoice,
+            languageIdentifier = FakeSlid("fr"),
+            parakeetEuroEngine = parakeetEuro
+        )
+        assertEquals(parakeetEn, euroRouter.resolveEngineForLanguage("en"))
+        assertEquals(parakeetEuro, euroRouter.resolveEngineForLanguage("fr"))
+        assertEquals(parakeetEuro, euroRouter.resolveEngineForLanguage("de"))
         assertEquals(senseVoice, euroRouter.resolveEngineForLanguage("yue"))
         assertEquals(senseVoice, euroRouter.resolveEngineForLanguage("zh-HK"))
         assertEquals(whisper, euroRouter.resolveEngineForLanguage("ar"))
+    }
+
+    @Test
+    fun testModelManagerResolveBestFitSelectsLanguageSpecificParakeetEuroAndWhisper() {
+        val present = mutableMapOf(
+            DefaultModelsCatalog.PARAKEET_TDT_110M.dirName to DefaultModelsCatalog.PARAKEET_TDT_110M.expectedFiles.toMutableSet(),
+            DefaultModelsCatalog.PARAKEET_TDT_0_6B_V3_EURO.dirName to DefaultModelsCatalog.PARAKEET_TDT_0_6B_V3_EURO.expectedFiles.toMutableSet(),
+            DefaultModelsCatalog.WHISPER_TINY.dirName to DefaultModelsCatalog.WHISPER_TINY.expectedFiles.toMutableSet(),
+            DefaultModelsCatalog.WHISPER_SMALL.dirName to DefaultModelsCatalog.WHISPER_SMALL.expectedFiles.toMutableSet(),
+            DefaultModelsCatalog.SENSE_VOICE_CANTONESE.dirName to DefaultModelsCatalog.SENSE_VOICE_CANTONESE.expectedFiles.toMutableSet()
+        )
+        val manager = ModelManager(FakeStorageProvider(present))
+
+        assertEquals(
+            DefaultModelsCatalog.PARAKEET_TDT_110M.id,
+            manager.resolveBestFitModel("en", preferredParakeetId = DefaultModelsCatalog.PARAKEET_TDT_110M.id).id
+        )
+        // Euro language automatically selects Parakeet v3 Euro even if EN 110M is preferred for EN
+        assertEquals(
+            DefaultModelsCatalog.PARAKEET_TDT_0_6B_V3_EURO.id,
+            manager.resolveBestFitModel("fr", preferredParakeetId = DefaultModelsCatalog.PARAKEET_TDT_110M.id).id
+        )
+        // Cantonese picks language-specific SenseVoice model
+        assertEquals(
+            DefaultModelsCatalog.SENSE_VOICE_CANTONESE.id,
+            manager.resolveBestFitModel("zh-HK").id
+        )
+        // Non-Euro / non-specific language picks highest-accuracy present Whisper
+        assertEquals(
+            DefaultModelsCatalog.WHISPER_SMALL.id,
+            manager.resolveBestFitModel("ar").id
+        )
     }
 
     @Test

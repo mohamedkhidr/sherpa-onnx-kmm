@@ -1,14 +1,15 @@
 package transcription.engine
 
+import transcription.manager.ModelManager
 import transcription.model.TranscriptionConfig
 import transcription.model.TranscriptionEngineType
 
 /**
  * Smart Hybrid Router that dynamically classifies spoken language via SLID (Whisper SLID)
- * and switches to the best engine:
- * - Parakeet for English and 25 supported European languages (ultra-fast, monotonic)
- * - SenseVoice for Cantonese (yue / zh-HK), Mandarin, Japanese, Korean
- * - Whisper for all other 99+ languages (with Local Agreement & prompt chaining)
+ * and routes to the best-fit engine:
+ * 1. Language-specific model when available for the language (e.g. SenseVoice for Cantonese `yue`, `zh`, `ja`, `ko`, or custom language-specific models)
+ * 2. Parakeet for English (`en` -> [parakeetEngine]) and 24 European languages ([parakeetEuroEngine] or [parakeetEngine])
+ * 3. Whisper ([whisperEngine]) for all other 99+ languages
  * - Online Streaming Zipformer when selected
  * - Cloud API when configured
  */
@@ -18,7 +19,9 @@ class SmartHybridRouter(
     private val whisperEngine: AsrEngine,
     private val senseVoiceEngine: AsrEngine? = null,
     private val cloudEngine: AsrEngine? = null,
-    private val languageIdentifier: LanguageIdentifier? = null
+    private val languageIdentifier: LanguageIdentifier? = null,
+    private val parakeetEuroEngine: AsrEngine? = null,
+    private val languageSpecificResolver: ((normalizedLang: String) -> AsrEngine?)? = null
 ) {
     private var resolvedEngine: AsrEngine? = null
     private var detectedLanguage: String? = null
@@ -30,23 +33,29 @@ class SmartHybridRouter(
     init {
         when (config.engineType) {
             TranscriptionEngineType.PARAKEET_ONNX -> {
-                resolvedEngine = parakeetEngine
-                if (!config.autoDetectLanguage && config.language.isNotBlank() && config.language != "auto") {
-                    detectedLanguage = config.language
+                val targetLang = config.language.takeIf { it.isNotBlank() && it != "auto" }
+                val clean = targetLang?.let { normalizeLangCode(it) }
+                resolvedEngine = if (clean != null && clean != "en" && clean in config.parakeetSupportedLanguages) {
+                    parakeetEuroEngine ?: parakeetEngine
+                } else {
+                    parakeetEngine
+                }
+                if (targetLang != null && !config.autoDetectLanguage) {
+                    detectedLanguage = clean
                 }
                 isResolved = true
             }
             TranscriptionEngineType.WHISPER_ONNX -> {
                 resolvedEngine = whisperEngine
                 if (!config.autoDetectLanguage && config.language.isNotBlank() && config.language != "auto") {
-                    detectedLanguage = config.language
+                    detectedLanguage = normalizeLangCode(config.language)
                 }
                 isResolved = true
             }
             TranscriptionEngineType.SENSE_VOICE_ONNX -> {
                 resolvedEngine = senseVoiceEngine ?: whisperEngine
                 if (!config.autoDetectLanguage && config.language.isNotBlank() && config.language != "auto") {
-                    detectedLanguage = config.language
+                    detectedLanguage = normalizeLangCode(config.language)
                 }
                 isResolved = true
             }
@@ -61,8 +70,8 @@ class SmartHybridRouter(
             }
             TranscriptionEngineType.AUTO_ROUTER -> {
                 if (!config.autoDetectLanguage && config.language.isNotBlank() && config.language != "auto") {
-                    detectedLanguage = config.language
-                    resolvedEngine = resolveEngineForLanguage(config.language)
+                    detectedLanguage = normalizeLangCode(config.language)
+                    resolvedEngine = resolveEngineForLanguage(detectedLanguage!!)
                     isResolved = true
                 }
             }
@@ -71,19 +80,31 @@ class SmartHybridRouter(
 
     fun resolveEngineForLanguage(lang: String): AsrEngine {
         return when (config.engineType) {
-            TranscriptionEngineType.PARAKEET_ONNX -> parakeetEngine
+            TranscriptionEngineType.PARAKEET_ONNX -> {
+                val clean = normalizeLangCode(lang)
+                if (clean != "en" && clean in config.parakeetSupportedLanguages) {
+                    parakeetEuroEngine ?: parakeetEngine
+                } else {
+                    parakeetEngine
+                }
+            }
             TranscriptionEngineType.WHISPER_ONNX -> whisperEngine
             TranscriptionEngineType.SENSE_VOICE_ONNX -> senseVoiceEngine ?: whisperEngine
             TranscriptionEngineType.CLOUD_API -> cloudEngine ?: whisperEngine
             TranscriptionEngineType.ONLINE_STREAMING -> parakeetEngine
             TranscriptionEngineType.AUTO_ROUTER -> {
                 val clean = normalizeLangCode(lang)
+                languageSpecificResolver?.invoke(clean)?.let { return it }
+
                 when {
                     clean == "yue" || clean == "zh" || clean == "ja" || clean == "ko" -> {
                         senseVoiceEngine ?: whisperEngine
                     }
-                    config.parakeetSupportedLanguages.contains(clean) -> {
+                    clean == "en" -> {
                         parakeetEngine
+                    }
+                    config.parakeetSupportedLanguages.contains(clean) -> {
+                        parakeetEuroEngine ?: parakeetEngine
                     }
                     else -> {
                         whisperEngine
@@ -143,23 +164,7 @@ class SmartHybridRouter(
     }
 
     companion object {
-        fun normalizeLangCode(raw: String): String {
-            val clean = raw.trim().lowercase()
-            return when (clean) {
-                "zh-hk", "zh_hk", "cantonese", "yue" -> "yue"
-                "english" -> "en"
-                "french" -> "fr"
-                "german" -> "de"
-                "spanish" -> "es"
-                "italian" -> "it"
-                "portuguese" -> "pt"
-                "arabic" -> "ar"
-                "chinese", "mandarin" -> "zh"
-                "japanese" -> "ja"
-                "korean" -> "ko"
-                else -> clean
-            }
-        }
+        fun normalizeLangCode(raw: String): String = ModelManager.normalizeLanguage(raw)
     }
 }
 
