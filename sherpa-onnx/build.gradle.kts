@@ -8,6 +8,10 @@ plugins {
 
 kotlin {
     jvm()
+    iosArm64()
+    iosSimulatorArm64()
+    macosArm64()
+
     android {
         namespace = "com.khidrew.sherpaonnx"
         compileSdk = libs.versions.android.compileSdk.get().toInt()
@@ -44,6 +48,8 @@ kotlin {
         jvmMain.dependencies {
             api(libs.sherpa.onnx.jvm)
             runtimeOnly(libs.sherpa.onnx.native.win.x64)
+            runtimeOnly(libs.sherpa.onnx.native.osx.aarch64)
+            runtimeOnly(libs.sherpa.onnx.native.osx.x64)
         }
     }
 

@@ -154,8 +154,22 @@ class JvmAudioDecoder : AudioDecoder {
         val process = try {
             pb.start()
         } catch (e: Exception) {
+            if (isMacOs()) {
+                val decoded = tryDecodeWithMacAfconvert(file, targetSampleRate)
+                if (decoded != null) {
+                    val totalSec = decoded.size / targetSampleRate.toFloat()
+                    val chunkSize = targetSampleRate * 2
+                    var offset = 0
+                    while (offset < decoded.size) {
+                        val end = (offset + chunkSize).coerceAtMost(decoded.size)
+                        onChunk(decoded.copyOfRange(offset, end), totalSec)
+                        offset = end
+                    }
+                    return
+                }
+            }
             throw IllegalStateException(
-                "FFmpeg is required on Windows to decode '.${file.extension}' media files. " +
+                "FFmpeg is required on desktop to decode '.${file.extension}' media files. " +
                     "Install FFmpeg and ensure it is on PATH (or convert to .wav).",
                 e
             )
@@ -228,6 +242,30 @@ class JvmAudioDecoder : AudioDecoder {
             out.toFloatOrNull() ?: 0f
         } catch (_: Exception) {
             0f
+        }
+    }
+
+    private fun isMacOs(): Boolean =
+        (System.getProperty("os.name") ?: "").contains("mac", ignoreCase = true)
+
+    private fun tryDecodeWithMacAfconvert(file: File, targetSampleRate: Int): FloatArray? {
+        val tempWav = File.createTempFile("sherpa_afconvert_", ".wav")
+        return try {
+            val proc = ProcessBuilder(
+                "afconvert",
+                "-f", "WAVE",
+                "-d", "LEI16@$targetSampleRate",
+                "-c", "1",
+                file.absolutePath,
+                tempWav.absolutePath
+            ).start()
+            if (proc.waitFor() == 0 && tempWav.exists() && tempWav.length() > 44) {
+                decodeWavFile(tempWav, targetSampleRate)
+            } else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            tempWav.delete()
         }
     }
 }
