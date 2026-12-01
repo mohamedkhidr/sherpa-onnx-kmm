@@ -200,7 +200,9 @@ class BenchmarkRunner(
                             memoryDeltaMB = memDelta,
                             detectedLanguage = res.detectedLanguage,
                             wordCount = words,
-                            transcriptPreview = res.fullText.take(240)
+                            transcriptPreview = res.fullText.take(240),
+                            fallbackOccurred = hw?.fallbackOccurred == true,
+                            hardwareNotes = hw?.notes.orEmpty()
                         )
                     }
                     is TranscriptionResult.Error -> {
@@ -267,21 +269,22 @@ class BenchmarkRunner(
         fun exportMarkdown(results: List<BenchmarkRunResult>): String = buildString {
             appendLine("# Sherpa-ONNX Benchmark Comparison")
             appendLine()
-            appendLine("| Label | Model | Hardware | Provider | VAD | Enhance | Init (ms) | Decode (ms) | RTF | Speedup | Words | Status |")
-            appendLine("|---|---|---|---|---|---|---|---|---|---|---|---|")
+            appendLine("| Label | Model | Req HW | Actual HW | Provider | Fallback | VAD | Enhance | Init (ms) | Decode (ms) | RTF | Speedup | Words | Status |")
+            appendLine("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
             for (r in results) {
                 val rtfStr = ((r.rtf * 1000f).roundToInt() / 1000f).toString()
                 val spdStr = "${((r.speedupX * 10f).roundToInt() / 10f)}x"
                 val status = r.error ?: "OK"
-                appendLine("| ${r.label} | ${r.modelName} | ${r.hardwareActual.label} | ${r.providerUsed} | ${r.vadEnabled} | ${r.enhancementEnabled} | ${r.initTimeMs} | ${r.processingTimeMs} | $rtfStr | $spdStr | ${r.wordCount} | $status |")
+                appendLine("| ${r.label} | ${r.modelName} | ${r.hardwareRequested.label} | ${r.hardwareActual.label} | ${r.providerUsed} | ${r.fallbackOccurred} | ${r.vadEnabled} | ${r.enhancementEnabled} | ${r.initTimeMs} | ${r.processingTimeMs} | $rtfStr | $spdStr | ${r.wordCount} | $status |")
             }
         }
 
         fun exportCsv(results: List<BenchmarkRunResult>): String = buildString {
-            appendLine("label,model_id,model_name,hw_requested,hw_actual,provider,vad,enhancement,audio_sec,init_ms,decode_ms,rtf,speedup_x,mem_delta_mb,words,error")
+            appendLine("label,model_id,model_name,hw_requested,hw_actual,provider,fallback,notes,vad,enhancement,audio_sec,init_ms,decode_ms,rtf,speedup_x,mem_delta_mb,words,error")
             for (r in results) {
+                val safeNotes = r.hardwareNotes.replace(",", ";")
                 val safeErr = (r.error ?: "").replace(",", ";")
-                appendLine("${r.label},${r.modelId},${r.modelName},${r.hardwareRequested},${r.hardwareActual},${r.providerUsed},${r.vadEnabled},${r.enhancementEnabled},${r.audioDurationSec},${r.initTimeMs},${r.processingTimeMs},${r.rtf},${r.speedupX},${r.memoryDeltaMB},${r.wordCount},$safeErr")
+                appendLine("${r.label},${r.modelId},${r.modelName},${r.hardwareRequested},${r.hardwareActual},${r.providerUsed},${r.fallbackOccurred},$safeNotes,${r.vadEnabled},${r.enhancementEnabled},${r.audioDurationSec},${r.initTimeMs},${r.processingTimeMs},${r.rtf},${r.speedupX},${r.memoryDeltaMB},${r.wordCount},$safeErr")
             }
         }
 

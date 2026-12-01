@@ -1,5 +1,7 @@
 package transcription.engine
 
+import android.content.Context
+import android.os.Build
 import com.k2fsa.sherpa.onnx.FastClusteringConfig
 import com.k2fsa.sherpa.onnx.OfflineNemoEncDecCtcModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
@@ -19,6 +21,7 @@ import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.QnnConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
@@ -27,6 +30,7 @@ import com.k2fsa.sherpa.onnx.SpokenLanguageIdentificationConfig
 import com.k2fsa.sherpa.onnx.SpokenLanguageIdentificationWhisperConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import transcription.manager.AndroidContextHolder
 import transcription.manager.AsrModelInfo
 import transcription.manager.ModelEngineType
 import transcription.manager.ModelStorageProvider
@@ -56,12 +60,67 @@ actual object PlatformEngineFactory {
         return File(dir, candidates.first())
     }
 
+    private fun findQnnArtifactPair(dir: File, rootFallback: File, baseName: String): Pair<File?, File?> {
+        val soFile = findFile(dir, rootFallback, "lib$baseName.so", "$baseName.so").takeIf { it.exists() }
+        val binFile = findFile(dir, rootFallback, "$baseName.bin").takeIf { it.exists() }
+        return Pair(soFile, binFile)
+    }
+
+    private fun ensureQnnEnvironment(context: Context? = AndroidContextHolder.appContext): String? {
+        val nativeDir = context?.applicationInfo?.nativeLibraryDir ?: return null
+        val htpLib = File(nativeDir, "libQnnHtp.so")
+        if (!htpLib.exists()) return null
+        val adspPath = "$nativeDir;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp"
+        runCatching { OfflineRecognizer.prependAdspLibraryPath(adspPath) }
+        runCatching { OnlineRecognizer.prependAdspLibraryPath(adspPath) }
+        return nativeDir
+    }
+
+    private fun hasQnnModelFiles(dir: File, rootDir: File): Boolean {
+        val checkDirs = listOf(dir, rootDir)
+        return checkDirs.any { d ->
+            d.listFiles()?.any { f ->
+                f.isFile && (f.extension == "bin" || f.extension == "so")
+            } == true
+        }
+    }
+
     private fun <T> createWithProviderFallback(
         requested: HardwareAccelerator,
         numThreads: Int,
+        modelHasQnnArtifacts: Boolean = false,
         createForProvider: (provider: String, threads: Int) -> T
     ): Pair<T, HardwareExecutionInfo> {
-        val initialInfo = PlatformHardware.resolveExecutionInfo(requested, numThreads)
+        var initialInfo = PlatformHardware.resolveExecutionInfo(requested, numThreads)
+
+        // Direct Sherpa-ONNX "qnn" provider strictly requires QNN .so/.bin model artifacts AND libQnnHtp.so.
+        // For standard .onnx models when NPU is requested, route via Android NNAPI HAL instead of crashing.
+        if (initialInfo.activeProvider == "qnn") {
+            val qnnDir = ensureQnnEnvironment()
+            if (qnnDir == null || !modelHasQnnArtifacts) {
+                val hasNnapi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
+                val fallbackReason = when {
+                    qnnDir == null -> "libQnnHtp.so missing from APK nativeLibraryDir"
+                    else -> "Model uses .onnx format (QNN requires QNN .so/.bin context binaries)"
+                }
+                initialInfo = if (hasNnapi) {
+                    initialInfo.copy(
+                        activeAccelerator = HardwareAccelerator.NPU,
+                        activeProvider = "nnapi",
+                        fallbackOccurred = false,
+                        notes = "$fallbackReason; running via Android NNAPI NPU/DSP delegate"
+                    )
+                } else {
+                    initialInfo.copy(
+                        activeAccelerator = HardwareAccelerator.CPU,
+                        activeProvider = "cpu",
+                        fallbackOccurred = true,
+                        notes = "$fallbackReason; running on CPU"
+                    )
+                }
+            }
+        }
+
         return try {
             val instance = createForProvider(initialInfo.activeProvider, initialInfo.threadsUsed)
             Pair(instance, initialInfo)
@@ -88,24 +147,53 @@ actual object PlatformEngineFactory {
     ): AsrEngine {
         val rootDir = File(storageProvider.getModelDirectoryPath(model.dirName))
         val dir = resolveModelDir(model, storageProvider)
+        val isQnnModel = hasQnnModelFiles(dir, rootDir)
 
-        val (recognizer, hwInfo) = createWithProviderFallback(accelerator, numThreads) { provider, threads ->
+        val (recognizer, hwInfo) = createWithProviderFallback(accelerator, numThreads, isQnnModel) { provider, threads ->
             val config = OfflineRecognizerConfig()
             config.modelConfig.numThreads = threads
             config.modelConfig.provider = provider
             config.modelConfig.debug = false
 
+            val defaultQnnConfig = QnnConfig(
+                backendLib = "libQnnHtp.so",
+                systemLib = "libQnnSystem.so",
+                htpPerfMode = true
+            )
+
             when (model.engineType) {
                 ModelEngineType.PARAKEET -> {
+                    val tokens = findFile(dir, rootDir, "tokens.txt")
+                    require(tokens.exists()) { "tokens.txt not found in ${dir.absolutePath} for ${model.name}" }
+
+                    val (encSo, encBin) = findQnnArtifactPair(dir, rootDir, "encoder")
+                    val (decSo, decBin) = findQnnArtifactPair(dir, rootDir, "decoder")
+                    val (joiSo, joiBin) = findQnnArtifactPair(dir, rootDir, "joiner")
+                    val (modSo, modBin) = findQnnArtifactPair(dir, rootDir, "model")
+
                     val encoder = findFile(dir, rootDir, "encoder.int8.onnx", "encoder.onnx")
                     val decoder = findFile(dir, rootDir, "decoder.int8.onnx", "decoder.onnx")
                     val joiner = findFile(dir, rootDir, "joiner.int8.onnx", "joiner.onnx")
-                    val tokens = findFile(dir, rootDir, "tokens.txt")
                     val ctcModel = findFile(dir, rootDir, "model.int8.onnx", "model.onnx")
 
-                    require(tokens.exists()) { "tokens.txt not found in ${dir.absolutePath} for ${model.name}" }
-
-                    if (encoder.exists() && decoder.exists() && joiner.exists()) {
+                    if (provider == "qnn" && ((encSo != null && decSo != null && joiSo != null) || (encBin != null && decBin != null && joiBin != null))) {
+                        val binaries = listOfNotNull(encBin, decBin, joiBin).joinToString(",") { it.absolutePath }
+                        config.modelConfig.transducer = OfflineTransducerModelConfig(
+                            encoder = encSo?.absolutePath ?: "",
+                            decoder = decSo?.absolutePath ?: "",
+                            joiner = joiSo?.absolutePath ?: "",
+                            qnnConfig = defaultQnnConfig.copy(contextBinary = binaries)
+                        )
+                        config.modelConfig.tokens = tokens.absolutePath
+                        config.modelConfig.modelType = "nemo_transducer"
+                    } else if (provider == "qnn" && (modSo != null || modBin != null)) {
+                        config.modelConfig.nemo = OfflineNemoEncDecCtcModelConfig(
+                            model = modSo?.absolutePath ?: "",
+                            qnnConfig = defaultQnnConfig.copy(contextBinary = modBin?.absolutePath ?: "")
+                        )
+                        config.modelConfig.tokens = tokens.absolutePath
+                        config.modelConfig.modelType = "nemo_ctc"
+                    } else if (encoder.exists() && decoder.exists() && joiner.exists()) {
                         config.modelConfig.transducer = OfflineTransducerModelConfig(
                             encoder = encoder.absolutePath,
                             decoder = decoder.absolutePath,
@@ -120,11 +208,13 @@ actual object PlatformEngineFactory {
                         config.modelConfig.tokens = tokens.absolutePath
                         config.modelConfig.modelType = "nemo_ctc"
                     } else {
-                        throw IllegalArgumentException("No valid Parakeet ONNX files found in ${dir.absolutePath}")
+                        throw IllegalArgumentException("No valid Parakeet ONNX/QNN files found in ${dir.absolutePath}")
                     }
                 }
 
                 ModelEngineType.WHISPER -> {
+                    val (encSo, encBin) = findQnnArtifactPair(dir, rootDir, "encoder")
+                    val (decSo, decBin) = findQnnArtifactPair(dir, rootDir, "decoder")
                     val encoder = findFile(
                         dir, rootDir,
                         "encoder.int8.onnx", "small-encoder.int8.onnx", "base-encoder.int8.onnx", "tiny-encoder.int8.onnx", "encoder.onnx"
@@ -137,31 +227,53 @@ actual object PlatformEngineFactory {
                         dir, rootDir,
                         "tokens.txt", "small-tokens.txt", "base-tokens.txt", "tiny-tokens.txt"
                     )
-                    require(encoder.exists() && decoder.exists() && tokens.exists()) {
-                        "Whisper model files incomplete in ${dir.absolutePath} for ${model.name}"
-                    }
+                    require(tokens.exists()) { "Whisper tokens.txt not found in ${dir.absolutePath}" }
 
-                    config.modelConfig.whisper = OfflineWhisperModelConfig(
-                        encoder = encoder.absolutePath,
-                        decoder = decoder.absolutePath,
-                        language = model.pinnedLanguage ?: ""
-                    )
+                    if (provider == "qnn" && ((encSo != null && decSo != null) || (encBin != null && decBin != null))) {
+                        val binaries = listOfNotNull(encBin, decBin).joinToString(",") { it.absolutePath }
+                        config.modelConfig.whisper = OfflineWhisperModelConfig(
+                            encoder = encSo?.absolutePath ?: "",
+                            decoder = decSo?.absolutePath ?: "",
+                            language = model.pinnedLanguage ?: "",
+                            qnnConfig = defaultQnnConfig.copy(contextBinary = binaries)
+                        )
+                    } else {
+                        require(encoder.exists() && decoder.exists()) {
+                            "Whisper model files incomplete in ${dir.absolutePath} for ${model.name}"
+                        }
+                        config.modelConfig.whisper = OfflineWhisperModelConfig(
+                            encoder = encoder.absolutePath,
+                            decoder = decoder.absolutePath,
+                            language = model.pinnedLanguage ?: ""
+                        )
+                    }
                     config.modelConfig.tokens = tokens.absolutePath
                     config.modelConfig.modelType = "whisper"
                 }
 
                 ModelEngineType.SENSE_VOICE -> {
+                    val (modSo, modBin) = findQnnArtifactPair(dir, rootDir, "model")
                     val modelFile = findFile(dir, rootDir, "model.int8.onnx", "model.onnx")
                     val tokens = findFile(dir, rootDir, "tokens.txt")
-                    require(modelFile.exists() && tokens.exists()) {
-                        "SenseVoice model files incomplete in ${dir.absolutePath} for ${model.name}"
-                    }
+                    require(tokens.exists()) { "SenseVoice tokens.txt missing in ${dir.absolutePath}" }
 
-                    config.modelConfig.senseVoice = OfflineSenseVoiceModelConfig(
-                        model = modelFile.absolutePath,
-                        language = model.pinnedLanguage ?: "auto",
-                        useInverseTextNormalization = true
-                    )
+                    if (provider == "qnn" && (modSo != null || modBin != null)) {
+                        config.modelConfig.senseVoice = OfflineSenseVoiceModelConfig(
+                            model = modSo?.absolutePath ?: "",
+                            language = model.pinnedLanguage ?: "auto",
+                            useInverseTextNormalization = true,
+                            qnnConfig = defaultQnnConfig.copy(contextBinary = modBin?.absolutePath ?: "")
+                        )
+                    } else {
+                        require(modelFile.exists()) {
+                            "SenseVoice model files incomplete in ${dir.absolutePath} for ${model.name}"
+                        }
+                        config.modelConfig.senseVoice = OfflineSenseVoiceModelConfig(
+                            model = modelFile.absolutePath,
+                            language = model.pinnedLanguage ?: "auto",
+                            useInverseTextNormalization = true
+                        )
+                    }
                     config.modelConfig.tokens = tokens.absolutePath
                     config.modelConfig.modelType = "sense_voice"
                 }
@@ -184,6 +296,7 @@ actual object PlatformEngineFactory {
     ): StreamingAsrEngine {
         val rootDir = File(storageProvider.getModelDirectoryPath(model.dirName))
         val dir = resolveModelDir(model, storageProvider)
+        val isQnnModel = hasQnnModelFiles(dir, rootDir)
 
         val encoder = dir.listFiles()?.firstOrNull { it.name.startsWith("encoder") && it.name.endsWith(".onnx") }
             ?: findFile(dir, rootDir, "encoder.int8.onnx", "encoder.onnx")
@@ -191,19 +304,35 @@ actual object PlatformEngineFactory {
             ?: findFile(dir, rootDir, "decoder.int8.onnx", "decoder.onnx")
         val joiner = dir.listFiles()?.firstOrNull { it.name.startsWith("joiner") && it.name.endsWith(".onnx") }
             ?: findFile(dir, rootDir, "joiner.int8.onnx", "joiner.onnx")
+        val (encSo, encBin) = findQnnArtifactPair(dir, rootDir, "encoder")
+        val (decSo, decBin) = findQnnArtifactPair(dir, rootDir, "decoder")
+        val (joiSo, joiBin) = findQnnArtifactPair(dir, rootDir, "joiner")
         val tokens = findFile(dir, rootDir, "tokens.txt")
 
-        require(encoder.exists() && decoder.exists() && joiner.exists() && tokens.exists()) {
-            "Streaming Zipformer files missing in ${dir.absolutePath}"
+        require(tokens.exists()) { "Streaming tokens.txt missing in ${dir.absolutePath}" }
+        if (!isQnnModel) {
+            require(encoder.exists() && decoder.exists() && joiner.exists()) {
+                "Streaming Zipformer files missing in ${dir.absolutePath}"
+            }
         }
 
-        val (recognizer, hwInfo) = createWithProviderFallback(accelerator, numThreads) { provider, threads ->
+        val (recognizer, hwInfo) = createWithProviderFallback(accelerator, numThreads, isQnnModel) { provider, threads ->
+            val qnnConfig = if (provider == "qnn") {
+                QnnConfig(
+                    backendLib = "libQnnHtp.so",
+                    systemLib = "libQnnSystem.so",
+                    contextBinary = listOfNotNull(encBin, decBin, joiBin).joinToString(",") { it.absolutePath },
+                    htpPerfMode = true
+                )
+            } else QnnConfig()
+
             val cfg = OnlineRecognizerConfig(
                 modelConfig = OnlineModelConfig(
                     transducer = OnlineTransducerModelConfig(
-                        encoder = encoder.absolutePath,
-                        decoder = decoder.absolutePath,
-                        joiner = joiner.absolutePath
+                        encoder = if (provider == "qnn") (encSo?.absolutePath ?: "") else encoder.absolutePath,
+                        decoder = if (provider == "qnn") (decSo?.absolutePath ?: "") else decoder.absolutePath,
+                        joiner = if (provider == "qnn") (joiSo?.absolutePath ?: "") else joiner.absolutePath,
+                        qnnConfig = qnnConfig
                     ),
                     tokens = tokens.absolutePath,
                     numThreads = threads,

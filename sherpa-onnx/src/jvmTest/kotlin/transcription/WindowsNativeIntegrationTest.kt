@@ -62,12 +62,15 @@ private class TestJvmModelStorageProvider : ModelStorageProvider {
 class WindowsNativeIntegrationTest {
 
     @Test
-    fun testSherpaNativeLibraryAndHardwareCapabilitiesLoadOnWindows() {
+    fun testSherpaNativeLibraryAndHardwareCapabilitiesLoadOnWindows() = runTest {
         val caps = PlatformHardware.detectCapabilities()
         assertTrue(caps.cpuCores >= 1)
         assertTrue(caps.sherpaVersion.isNotBlank() && caps.sherpaVersion != "unknown")
         assertTrue(caps.ortVersion.isNotBlank() && caps.ortVersion != "unknown")
         assertTrue(caps.supportedProviders.contains("cpu"))
+        val report = PlatformHardware.verifyHardwareAcceleration()
+        assertTrue(report.checks.isNotEmpty())
+        assertTrue(report.summary.isNotBlank())
     }
 
     @Test
@@ -110,13 +113,22 @@ class WindowsNativeIntegrationTest {
                     numThreads = 2,
                     useVad = true,
                     language = "en"
+                ),
+                BenchmarkScenario(
+                    id = "parakeet-v3-gpu",
+                    label = "Parakeet v3 Euro • GPU",
+                    model = DefaultModelsCatalog.PARAKEET_TDT_0_6B_V3_EURO,
+                    accelerator = HardwareAccelerator.GPU,
+                    numThreads = 2,
+                    useVad = true,
+                    language = "en"
                 )
             ),
             vadModel = DefaultModelsCatalog.SILERO_VAD
         )
 
         println(BenchmarkRunner.exportMarkdown(results))
-        assertEquals(2, results.size)
+        assertEquals(3, results.size)
         assertTrue(results.all { it.error == null && it.transcriptPreview.isNotBlank() })
     }
 
