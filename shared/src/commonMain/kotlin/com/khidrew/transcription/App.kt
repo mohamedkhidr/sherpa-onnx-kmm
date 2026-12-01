@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -35,6 +34,7 @@ import com.khidrew.transcription.ui.HardwareTelemetryBanner
 import com.khidrew.transcription.ui.MediaFileScreen
 import com.khidrew.transcription.ui.ModelsScreen
 import com.khidrew.transcription.ui.RealtimeScreen
+import com.khidrew.transcription.ui.SherpaStudioTheme
 import com.khidrew.transcription.ui.SpeakerIdScreen
 
 private fun tabBadge(tab: SampleTab): String = when (tab) {
@@ -63,7 +63,7 @@ fun App(
     val state by controller.state.collectAsState()
     val platform = remember { getPlatform() }
 
-    MaterialTheme {
+    SherpaStudioTheme(themeMode = state.themeMode) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
@@ -77,7 +77,9 @@ fun App(
                         hardwareInfo = state.activeHardwareInfo,
                         isRunning = state.isInferenceRunning,
                         activeTaskLabel = state.activeTaskLabel,
-                        platformName = platform.name
+                        platformName = platform.name,
+                        themeMode = state.themeMode,
+                        onCycleTheme = { controller.cycleThemeMode() }
                     )
                 },
                 bottomBar = {

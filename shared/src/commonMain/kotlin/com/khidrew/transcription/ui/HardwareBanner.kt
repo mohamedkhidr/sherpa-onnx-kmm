@@ -16,8 +16,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +37,8 @@ fun HardwareTelemetryBanner(
     isRunning: Boolean,
     activeTaskLabel: String,
     platformName: String,
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
+    onCycleTheme: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val badgeColor = when (hardwareInfo.activeAccelerator) {
@@ -107,6 +111,16 @@ fun HardwareTelemetryBanner(
                             fontWeight = FontWeight.Medium,
                             color = if (isRunning) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onCycleTheme,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "Theme: ${themeMode.label}",
+                            style = MaterialTheme.typography.labelSmall
                         )
                     }
                 }
