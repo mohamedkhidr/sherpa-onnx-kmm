@@ -46,7 +46,9 @@ class UnifiedTranscriber(
     val modelManager: transcription.manager.ModelManager? = null,
     val sentenceProcessor: SentenceProcessor = SentenceProcessor(),
     val cleaner: TranscriptCleaner = TranscriptCleaner(),
-    val paragraphGrouper: ParagraphGrouper = ParagraphGrouper()
+    val paragraphGrouper: ParagraphGrouper = ParagraphGrouper(),
+    val parakeetEuroEngine: AsrEngine? = null,
+    val languageSpecificResolver: ((normalizedLang: String) -> AsrEngine?)? = null
 ) {
     val router = SmartHybridRouter(
         config = config,
@@ -54,7 +56,9 @@ class UnifiedTranscriber(
         whisperEngine = whisperEngine,
         senseVoiceEngine = senseVoiceEngine,
         cloudEngine = cloudEngine,
-        languageIdentifier = languageIdentifier
+        languageIdentifier = languageIdentifier,
+        parakeetEuroEngine = parakeetEuroEngine,
+        languageSpecificResolver = languageSpecificResolver
     )
 
     private val fileStrategy = FileTranscriptionStrategy(
